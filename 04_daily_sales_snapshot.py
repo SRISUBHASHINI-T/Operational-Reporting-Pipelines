@@ -56,7 +56,8 @@ SMTP_HOST = os.getenv("SMTP_HOST", "smtp.gmail.com")
 SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
 SMTP_USER = os.getenv("SMTP_USER", "")
 SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "")
-EMAIL_TO = [e for e in os.getenv("SNAPSHOT_EMAIL_TO", "store-leads@example.com").split(",") if e]
+EMAIL_TO = [e.strip() for e in os.getenv("SNAPSHOT_EMAIL_TO", "store-leads@example.com").split(",") if e.strip()]
+SEND_EMAIL = os.getenv("SEND_EMAIL", "true").lower() == "true"   # set "false" for a dry run
 SIGN_OFF = "Analytics Team"
 
 yesterday = (datetime.now(pytz.timezone(TZ)) - timedelta(days=1)).date()
@@ -72,18 +73,23 @@ latest_erp_day = spark.sql(f"""
     WHERE till_user <> 'sysadmin' AND till_label NOT LIKE '%(retired)%'
 """).collect()[0]["d"]
 
+# Every (schema, table) pair must have landed today. landed_at is UTC, so it is
+# converted to local time before taking the date - otherwise loads between
+# 00:00 and 05:30 IST would count as "yesterday".
 loaded_today = {
-    r["obj_label"]
+    (r["zone_name"], r["obj_label"])
     for r in spark.sql(f"""
-        SELECT obj_label
+        SELECT DISTINCT zone_name, obj_label
         FROM {LOAD_LOG}
         WHERE obj_label IN ({",".join(f"'{t}'" for t in REQUIRED_LOADS["tables"])})
           AND zone_name IN ({",".join(f"'{s}'" for s in REQUIRED_LOADS["schemas"])})
           AND state_flag = 'ok'
-          AND CAST(landed_at AS DATE) = CAST(FROM_UTC_TIMESTAMP(current_timestamp(), '{TZ}') AS DATE)
+          AND CAST(FROM_UTC_TIMESTAMP(landed_at, '{TZ}') AS DATE)
+              = CAST(FROM_UTC_TIMESTAMP(current_timestamp(), '{TZ}') AS DATE)
     """).collect()
 }
-missing = [t for t in REQUIRED_LOADS["tables"] if t not in loaded_today]
+missing = [f"{s}.{t}" for s in REQUIRED_LOADS["schemas"] for t in REQUIRED_LOADS["tables"]
+           if (s, t) not in loaded_today]
 
 if missing or latest_erp_day != yesterday:
     print(f"Data not ready - ERP latest={latest_erp_day}, missing loads={missing}. Stopping.")
@@ -151,7 +157,8 @@ maple_sales = sales_frames(
 def unpivot_targets(table):
     """Wide sheet (goal_day, <one column per outlet>) -> long (goal_day, outlet, day_goal)."""
     df = spark.read.table(table)
-    pairs = ", ".join(f"'{s}', `{s}`" for s in STORES if s in df.columns)
+    # stack() needs every value column to have the same type - cast them all.
+    pairs = ", ".join(f"'{s}', CAST(`{s}` AS DOUBLE)" for s in STORES if s in df.columns)
     n = sum(1 for s in STORES if s in df.columns)
     return df.select("goal_day", F.expr(f"stack({n}, {pairs}) AS (outlet, day_goal)"))
 
@@ -302,14 +309,19 @@ th, .label, .header {{ background: #2E4057; color: #fff; }}
 
 
 # ── CELL 9: Send ───────────────────────────────────────────────────────────
-msg = MIMEMultipart("alternative")
-msg["From"] = SMTP_USER
-msg["To"] = ", ".join(EMAIL_TO)
-msg["Subject"] = f"Sales Snapshot - Banyan & Maple - {yesterday:%d %b %Y}"
-msg.attach(MIMEText(html_body, "html"))
+def send_snapshot():
+    msg = MIMEMultipart("alternative")
+    msg["From"] = SMTP_USER
+    msg["To"] = ", ".join(EMAIL_TO)
+    msg["Subject"] = f"Sales Snapshot - Banyan & Maple - {yesterday:%d %b %Y}"
+    msg.attach(MIMEText(html_body, "html"))
 
-with smtplib.SMTP(SMTP_HOST, SMTP_PORT) as server:
-    server.starttls()
-    server.login(SMTP_USER, SMTP_PASSWORD)
-    server.sendmail(SMTP_USER, EMAIL_TO, msg.as_string())
-print("Email sent.")
+    with smtplib.SMTP(SMTP_HOST, SMTP_PORT) as server:
+        server.starttls()
+        server.login(SMTP_USER, SMTP_PASSWORD)
+        server.sendmail(SMTP_USER, EMAIL_TO, msg.as_string())
+    print("Email sent.")
+
+
+if SEND_EMAIL:
+    send_snapshot()
