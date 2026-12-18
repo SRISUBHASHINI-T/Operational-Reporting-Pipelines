@@ -63,8 +63,10 @@ SMTP_HOST = os.getenv("SMTP_HOST", "smtp.gmail.com")
 SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
 SMTP_USER = os.getenv("SMTP_USER", "")
 SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "")
-EMAIL_TO = [e for e in os.getenv("HR_EMAIL_TO", "hr-leads@example.com").split(",") if e]
-MAIL_CC = [e for e in os.getenv("HR_EMAIL_CC", "").split(",") if e]
+EMAIL_TO = [e.strip() for e in os.getenv("HR_EMAIL_TO", "hr-leads@example.com").split(",") if e.strip()]
+MAIL_CC = [e.strip() for e in os.getenv("HR_EMAIL_CC", "").split(",") if e.strip()]
+# Dry run: build the report but don't send it or touch the snapshot table.
+SEND_EMAIL = os.getenv("SEND_EMAIL", "true").lower() == "true"
 SIGN_OFF = "Analytics Team"
 MAX_LISTED_EMPLOYEES = 20
 
@@ -256,28 +258,35 @@ email_body = f"""
 
 
 # ── CELL 7: Send, then persist snapshot ────────────────────────────────────
-msg = MIMEMultipart("alternative")
-msg["From"] = SMTP_USER
-msg["To"] = ", ".join(EMAIL_TO)
-if MAIL_CC:
-    msg["Cc"] = ", ".join(MAIL_CC)
-msg["Subject"] = "Employee Headcount Summary" + (" - First Run" if first_run else " - With Change Analysis")
-msg.attach(MIMEText(email_body, "html"))
+def send_and_snapshot():
+    msg = MIMEMultipart("alternative")
+    msg["From"] = SMTP_USER
+    msg["To"] = ", ".join(EMAIL_TO)
+    if MAIL_CC:
+        msg["Cc"] = ", ".join(MAIL_CC)
+    msg["Subject"] = "Employee Headcount Summary" + (" - First Run" if first_run else " - With Change Analysis")
+    msg.attach(MIMEText(email_body, "html"))
 
-try:
-    with smtplib.SMTP(SMTP_HOST, SMTP_PORT) as server:
-        server.starttls()
-        server.login(SMTP_USER, SMTP_PASSWORD)
-        server.send_message(msg, from_addr=SMTP_USER, to_addrs=EMAIL_TO + MAIL_CC)
-    print("Email sent.")
+    try:
+        with smtplib.SMTP(SMTP_HOST, SMTP_PORT) as server:
+            server.starttls()
+            server.login(SMTP_USER, SMTP_PASSWORD)
+            server.send_message(msg, from_addr=SMTP_USER, to_addrs=EMAIL_TO + MAIL_CC)
+        print("Email sent.")
 
-    # Snapshot is only overwritten after a successful send, so a failed run
-    # doesn't silently "consume" the changes nobody was told about.
-    (combined_df.select(*DETAIL_COLS)
-        .withColumn("captured_at", F.current_timestamp())
-        .write.mode("overwrite").option("overwriteSchema", "true")
-        .format("delta").saveAsTable(SNAPSHOT_TABLE))
-    print(f"Snapshot saved to {SNAPSHOT_TABLE}")
-except Exception as exc:
-    print(f"Send failed - snapshot NOT updated: {exc}")
-    raise
+        # Snapshot is only overwritten after a successful send, so a failed run
+        # doesn't silently "consume" the changes nobody was told about.
+        (combined_df.select(*DETAIL_COLS)
+            .withColumn("captured_at", F.current_timestamp())
+            .write.mode("overwrite").option("overwriteSchema", "true")
+            .format("delta").saveAsTable(SNAPSHOT_TABLE))
+        print(f"Snapshot saved to {SNAPSHOT_TABLE}")
+    except Exception as exc:
+        print(f"Send failed - snapshot NOT updated: {exc}")
+        raise
+
+
+if SEND_EMAIL:
+    send_and_snapshot()
+else:
+    print("SEND_EMAIL is off - report built (see email_body), snapshot NOT updated.")
