@@ -46,7 +46,7 @@ ROLLING_DAYS = 120
 # ---- Behaviour flags -----------------------------------------------------
 INCLUDE_CASH_IN_TOTAL = True   # add cash-register deposits into Total
 USE_UPI_AGGREGATOR = True      # reconcile UPI against terminal + aggregator
-SEND_EMAIL = True
+SEND_EMAIL = os.getenv("SEND_EMAIL", "true").lower() == "true"   # set "false" for a dry run
 
 # ---- Mail (never hard-code credentials; use env vars or Key Vault) -------
 SMTP_HOST = os.getenv("SMTP_HOST", "smtp.gmail.com")
@@ -472,9 +472,9 @@ def build_excel():
         "Report Day":            (recon_day, money, recon_header_fill, diffs, "C2", 22),
         "Consolidated":          (recon_cons, money, recon_header_fill, diffs, "C2", 22),
         "Order Level - Day":     (orders_day_pd.rename(columns=ORDER_COLS)[list(ORDER_COLS.values())],
-                                  ["Sale Amount", "Mode Amount"], lambda _: FILL("404040"), (), "A2", 30),
+                                  ["Bill Value", "Tender Value"], lambda _: FILL("404040"), (), "A2", 30),
         "Order Level - Consol.": (orders_cons_pd.rename(columns=ORDER_COLS)[list(ORDER_COLS.values())],
-                                  ["Sale Amount", "Mode Amount"], lambda _: FILL("404040"), (), "A2", 30),
+                                  ["Bill Value", "Tender Value"], lambda _: FILL("404040"), (), "A2", 30),
     }
     with pd.ExcelWriter(out, engine="openpyxl") as writer:
         for name, (df, money_cols, fill_fn, diff_cols, freeze, width) in sheets.items():
