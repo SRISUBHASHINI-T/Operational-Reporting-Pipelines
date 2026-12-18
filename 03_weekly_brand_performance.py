@@ -41,11 +41,19 @@ from openpyxl.utils import get_column_letter
 
 spark.conf.set("spark.sql.parquet.datetimeRebaseModeInRead", "CORRECTED")
 spark.conf.set("spark.sql.parquet.int96RebaseModeInRead", "CORRECTED")
+# utc_to_local_day() treats Spark timestamps as UTC once they reach pandas;
+# that only holds if the session clock is UTC (Fabric default) - pin it.
+spark.conf.set("spark.sql.session.timeZone", "UTC")
 
-REPORT_START = pd.Timestamp("2026-10-05")
-REPORT_END = pd.Timestamp("2026-10-11")
+# Report week (Mon-Sun). None = the last completed week; or pin a past week,
+# e.g. REPORT_WEEK_END = "2026-10-11".
+REPORT_WEEK_END = os.getenv("REPORT_WEEK_END") or None
+_today = pd.Timestamp.now(tz="Asia/Kolkata").tz_localize(None).normalize()
+REPORT_END = (pd.Timestamp(REPORT_WEEK_END) if REPORT_WEEK_END
+              else _today - pd.Timedelta(days=_today.dayofweek + 1))      # last Sunday
+REPORT_START = REPORT_END - pd.Timedelta(days=6)
 MTD_START = REPORT_END.replace(day=1)
-OUT_PATH = "/lakehouse/default/Files/weekly_brand_dashboard.xlsx"
+OUT_PATH = os.getenv("WEEKLY_OUT_PATH", "/lakehouse/default/Files/weekly_brand_dashboard.xlsx")
 
 BRANDS = ["BANYAN", "CEDAR", "MAPLE", "WILLOW"]
 SUB_BRAND_PATTERN = r"lumen"            # maker-name regex for the jewellery line
@@ -56,7 +64,8 @@ SMTP_HOST = os.getenv("SMTP_HOST", "smtp.gmail.com")
 SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
 SMTP_USER = os.getenv("SMTP_USER", "")
 SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "")
-EMAIL_TO = [e for e in os.getenv("WEEKLY_EMAIL_TO", "leadership@example.com").split(",") if e]
+EMAIL_TO = [e.strip() for e in os.getenv("WEEKLY_EMAIL_TO", "leadership@example.com").split(",") if e.strip()]
+SEND_EMAIL = os.getenv("SEND_EMAIL", "true").lower() == "true"   # set "false" for a dry run
 
 week_start, week_end, month_start = REPORT_START, REPORT_END, MTD_START
 print(f"Week {week_start.date()} -> {week_end.date()} | MTD from {month_start.date()}")
@@ -261,8 +270,16 @@ for b in BRANDS:
 
 # ── CELL 7: Targets ────────────────────────────────────────────────────────
 def target(table):
+    """
+    Target sheets are WIDE (goal_day + one column per store, the same tables
+    notebook 04 unpivots). Sum the store columns into one daily goal; a long
+    sheet that already has a `day_goal` column is used as is.
+    """
     df = read(table)
     df["goal_day"] = to_day(df["goal_day"], dayfirst=True)
+    if "day_goal" not in df.columns:
+        store_cols = [c for c in df.columns if c != "goal_day"]
+        df["day_goal"] = sum(to_amount(df[c]) for c in store_cols)
     return week_mtd(df, "goal_day", "day_goal")
 
 
@@ -452,21 +469,26 @@ print(f"Saved {OUT_PATH}")
 
 
 # ── CELL 11: Email ─────────────────────────────────────────────────────────
-msg = MIMEMultipart()
-msg["From"] = SMTP_USER
-msg["To"] = ", ".join(EMAIL_TO)
-msg["Subject"] = f"Weekly Brand Performance - {week_start:%d-%m-%Y} to {week_end:%d-%m-%Y}"
-msg.attach(MIMEText("Attached is the weekly brand-wise performance dashboard.", "plain"))
+def send_dashboard():
+    msg = MIMEMultipart()
+    msg["From"] = SMTP_USER
+    msg["To"] = ", ".join(EMAIL_TO)
+    msg["Subject"] = f"Weekly Brand Performance - {week_start:%d-%m-%Y} to {week_end:%d-%m-%Y}"
+    msg.attach(MIMEText("Attached is the weekly brand-wise performance dashboard.", "plain"))
 
-with open(OUT_PATH, "rb") as f:
-    part = MIMEBase("application", "octet-stream")
-    part.set_payload(f.read())
-encoders.encode_base64(part)
-part.add_header("Content-Disposition", f'attachment; filename="Weekly_Dashboard_{week_end:%Y%m%d}.xlsx"')
-msg.attach(part)
+    with open(OUT_PATH, "rb") as f:
+        part = MIMEBase("application", "octet-stream")
+        part.set_payload(f.read())
+    encoders.encode_base64(part)
+    part.add_header("Content-Disposition", f'attachment; filename="Weekly_Dashboard_{week_end:%Y%m%d}.xlsx"')
+    msg.attach(part)
 
-with smtplib.SMTP(SMTP_HOST, SMTP_PORT) as server:
-    server.starttls()
-    server.login(SMTP_USER, SMTP_PASSWORD)
-    server.sendmail(SMTP_USER, EMAIL_TO, msg.as_string())
-print("Email sent.")
+    with smtplib.SMTP(SMTP_HOST, SMTP_PORT) as server:
+        server.starttls()
+        server.login(SMTP_USER, SMTP_PASSWORD)
+        server.sendmail(SMTP_USER, EMAIL_TO, msg.as_string())
+    print("Email sent.")
+
+
+if SEND_EMAIL:
+    send_dashboard()
